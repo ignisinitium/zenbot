@@ -1,9 +1,8 @@
 'use strict'
 
 const path = require('path')
-
 const webpack = require('webpack')
-const MiniCssExtractPlugin = require('mini-css-extract-plugin');
+const MiniCssExtractPlugin = require('mini-css-extract-plugin')
 
 module.exports = {
   entry: {
@@ -18,7 +17,7 @@ module.exports = {
       $: 'jquery',
       jQuery: 'jquery',
       'window.jQuery': 'jquery',
-      Popper: ['popper.js', 'default'],
+      Popper: ['@popperjs/core', 'default'],
     }),
     new MiniCssExtractPlugin({
       filename: '[name].bundle.css'
@@ -31,85 +30,57 @@ module.exports = {
   },
   module: {
     rules: [
-      { 
-        test: /\.js$/, 
-        loader: 'babel-loader', 
-        exclude: /(node_modules)/, 
-        options: { presets: ['env'] } },
+      {
+        test: /\.js$/,
+        loader: 'babel-loader',
+        exclude: /(node_modules)/,
+        options: {
+          presets: ['@babel/preset-env']
+        }
+      },
       {
         test: /\.(scss)$/,
-        use: [{
-          loader: 'style-loader', // inject CSS to page
-        }, {
-          loader: 'css-loader', // translates CSS into CommonJS modules
-        }, {
-          loader: 'postcss-loader', // Run post css actions
-          options: {
-            plugins: function () { // post css plugins, can be exported to postcss.config.js
-              return [
-                require('precss'),
-                require('autoprefixer')
-              ]
+        use: [
+          'style-loader',
+          'css-loader',
+          {
+            loader: 'postcss-loader',
+            options: {
+              postcssOptions: {
+                plugins: [
+                  'autoprefixer'
+                ]
+              }
             }
-          }
-        }, {
-          loader: 'sass-loader' // compiles SASS to CSS
-        }]
+          },
+          'sass-loader'
+        ]
       },
       {
         test: /\.css$/,
         use: [MiniCssExtractPlugin.loader, 'css-loader']
       },
-      { 
-        test: /\.eot(\?v=\d+\.\d+\.\d+)?$/, 
-        loader: 'file' 
+      {
+        test: /\.(woff|woff2|eot|ttf|otf)$/i,
+        type: 'asset/resource',
       },
-      { 
-        test: /\.(woff|woff2)$/, 
-        use: ['url-loader', 
-        { options: 
-          { 
-            limit: 5000
-          } 
-        } ] 
-      },
-      { 
-        test: /\.ttf(\?v=\d+\.\d+\.\d+)?$/, 
-        use: [{
-          loader: 'url-loader', 
-          options: { 
-            limit: 10000, 
-            mimetype: 'application/octet-stream' 
-          } 
-        }] 
-      },
-      { 
-        test: /\.svg(\?v=\d+\.\d+\.\d+)?$/, 
-        use: [{
-          loader: 'url-loader', 
-          options: { 
-            limit: 10000, 
-            mimetype: 'image/svg+xml' 
-          } 
-        }] 
+      {
+        test: /\.(png|svg|jpg|jpeg|gif)$/i,
+        type: 'asset/resource',
       },
       {
         test: require.resolve('jquery'),
-        use: [{
-          loader: 'expose-loader',
-          options: {
-            exposes: ['$','jQuery']
-          }
-        }]
+        loader: 'expose-loader',
+        options: {
+          exposes: ['$', 'jQuery']
+        }
       },
       {
         test: require.resolve('./webpack-src/js/echarts.js'),
-        use: [{
-          loader: 'expose-loader',
-          options: {
-            exposes: ['echarts']
-          }
-        }]
+        loader: 'expose-loader',
+        options: {
+          exposes: ['echarts']
+        }
       }
     ],
   },

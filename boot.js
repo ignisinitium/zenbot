@@ -58,16 +58,21 @@ module.exports = function (cb) {
       (authMechanism ? '&authMechanism=' + authMechanism : '' )
   }
 
-  require('mongodb').MongoClient.connect(connectionString, { useNewUrlParser: true, useUnifiedTopology: true}, function (err, client) {
-    if (err) {
+  // MongoDB v6+ uses promise-based API
+  var { MongoClient } = require('mongodb')
+  var client = new MongoClient(connectionString)
+
+  client.connect()
+    .then(function() {
+      var db = client.db(zenbot.conf.mongo.db)
+      _.set(zenbot, 'conf.db.mongo', db)
+      _.set(zenbot, 'conf.db.client', client)
+      cb(null, zenbot)
+    })
+    .catch(function(err) {
       console.error('WARNING: MongoDB Connection Error: ', err)
       console.error('WARNING: without MongoDB some features (such as backfilling/simulation) may be disabled.')
-      console.error('Attempted authentication string: ' + connectionString)
+      console.error('Attempted connection string: ' + connectionString)
       cb(null, zenbot)
-      return
-    }
-    var db = client.db(zenbot.conf.mongo.db)
-    _.set(zenbot, 'conf.db.mongo', db)
-    cb(null, zenbot)
-  })
+    })
 }

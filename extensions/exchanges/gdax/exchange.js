@@ -1,42 +1,142 @@
-var Gdax = require('coinbase-pro'),
+var crypto = require('crypto'),
+  https = require('https'),
+  WebSocket = require('ws'),
   minimist = require('minimist')
 
 module.exports = function gdax (conf) {
   var so = minimist(process.argv)
-  var public_client = {}, authed_client, websocket_client = {}, websocket_cache = {}
+  var websocket_client = {}, websocket_cache = {}
 
-  function publicClient (product_id) {
-    if (!public_client[product_id]) {
-      websocketClient(product_id)
-      public_client[product_id] = new Gdax.PublicClient(conf.gdax.apiURI)
-    }
-    return public_client[product_id]
+  // API Configuration
+  var apiConfig = {
+    // Production endpoints
+    restURI: 'https://api.exchange.coinbase.com',
+    websocketURI: 'wss://ws-feed.exchange.coinbase.com',
+    // Sandbox endpoints (used when conf.gdax.sandbox is true)
+    sandboxRestURI: 'https://api-public.sandbox.exchange.coinbase.com',
+    sandboxWebsocketURI: 'wss://ws-feed-public.sandbox.exchange.coinbase.com'
   }
 
-  function websocketClient (product_id) {
-    if (!websocket_client[product_id]) {
-      var auth = null
-      var client_state = {}
-      if(conf.gdax.key && conf.gdax.key !== 'YOUR-API-KEY'){
-        auth = {
-          key: conf.gdax.key,
-          secret: conf.gdax.b64secret,
-          passphrase: conf.gdax.passphrase
+  function getRestURI() {
+    return conf.gdax.sandbox === true ? apiConfig.sandboxRestURI : apiConfig.restURI
+  }
+
+  function getWebsocketURI() {
+    return conf.gdax.sandbox === true ? apiConfig.sandboxWebsocketURI : apiConfig.websocketURI
+  }
+
+  // Generate authentication signature for REST API
+  function generateSignature(timestamp, method, requestPath, body) {
+    var what = timestamp + method.toUpperCase() + requestPath + (body || '')
+    var key = Buffer.from(conf.gdax.b64secret, 'base64')
+    var hmac = crypto.createHmac('sha256', key)
+    return hmac.update(what).digest('base64')
+  }
+
+  // Make authenticated REST API request
+  function makeRequest(method, path, body, cb) {
+    var timestamp = Date.now() / 1000
+    var bodyStr = body ? JSON.stringify(body) : ''
+    var signature = generateSignature(timestamp.toString(), method, path, bodyStr)
+
+    var url = new URL(getRestURI() + path)
+    var options = {
+      hostname: url.hostname,
+      port: 443,
+      path: url.pathname + url.search,
+      method: method,
+      headers: {
+        'CB-ACCESS-KEY': conf.gdax.key,
+        'CB-ACCESS-SIGN': signature,
+        'CB-ACCESS-TIMESTAMP': timestamp,
+        'CB-ACCESS-PASSPHRASE': conf.gdax.passphrase,
+        'Content-Type': 'application/json',
+        'User-Agent': 'zenbot'
+      }
+    }
+
+    var req = https.request(options, function(res) {
+      var data = ''
+      res.on('data', function(chunk) {
+        data += chunk
+      })
+      res.on('end', function() {
+        var parsed
+        try {
+          parsed = JSON.parse(data)
+        } catch (e) {
+          return cb(new Error('Invalid JSON response: ' + data))
         }
-      if(conf.gdax.sandbox == true){
-        conf.gdax.websocketURI = 'wss://ws-feed-public.sandbox.pro.coinbase.com' }
+        if (res.statusCode !== 200) {
+          var err = new Error('HTTP ' + res.statusCode + ': ' + (parsed.message || data))
+          err.code = 'HTTP_STATUS'
+          err.statusCode = res.statusCode
+          err.body = parsed
+          return cb(err, res, parsed)
+        }
+        cb(null, res, parsed)
+      })
+    })
+
+    req.on('error', function(err) {
+      cb(err)
+    })
+
+    if (bodyStr) {
+      req.write(bodyStr)
+    }
+    req.end()
+  }
+
+  // Make public (unauthenticated) REST API request
+  function makePublicRequest(method, path, cb) {
+    var url = new URL(getRestURI() + path)
+    var options = {
+      hostname: url.hostname,
+      port: 443,
+      path: url.pathname + url.search,
+      method: method,
+      headers: {
+        'Content-Type': 'application/json',
+        'User-Agent': 'zenbot'
       }
+    }
 
-      var channels = ['matches', 'ticker']
+    var req = https.request(options, function(res) {
+      var data = ''
+      res.on('data', function(chunk) {
+        data += chunk
+      })
+      res.on('end', function() {
+        var parsed
+        try {
+          parsed = JSON.parse(data)
+        } catch (e) {
+          return cb(new Error('Invalid JSON response: ' + data))
+        }
+        if (res.statusCode !== 200) {
+          var err = new Error('HTTP ' + res.statusCode + ': ' + (parsed.message || data))
+          err.code = 'HTTP_STATUS'
+          err.statusCode = res.statusCode
+          err.body = parsed
+          return cb(err, res, parsed)
+        }
+        cb(null, res, parsed)
+      })
+    })
 
-      // subscribe to user channels which need fully auth data
-      if (auth) {
-        channels.push('user')
-      }
+    req.on('error', function(err) {
+      cb(err)
+    })
 
-      websocket_client[product_id] = new Gdax.WebsocketClient([product_id], conf.gdax.websocketURI, auth, {channels})
+    req.end()
+  }
 
-      // initialize a cache for the websocket connection
+  function websocketClient(product_id) {
+    if (!websocket_client[product_id]) {
+      var client_state = {}
+
+      // Initialize websocket cache
       websocket_cache[product_id] = {
         trades: [],
         trade_ids: [],
@@ -44,15 +144,49 @@ module.exports = function gdax (conf) {
         ticker: {}
       }
 
-      websocket_client[product_id].on('open', () => {
+      var wsURI = getWebsocketURI()
+      websocket_client[product_id] = new WebSocket(wsURI)
+
+      websocket_client[product_id].on('open', function() {
         if (so.debug) {
           console.log('websocket connection to ' + product_id + ' opened')
         }
+
+        // Build subscription message
+        var subscribeMsg = {
+          type: 'subscribe',
+          product_ids: [product_id],
+          channels: ['matches', 'ticker', 'heartbeat']
+        }
+
+        // Add authentication for user channel if credentials available
+        if (conf.gdax.key && conf.gdax.key !== 'YOUR-API-KEY') {
+          var timestamp = Date.now() / 1000
+          var signature = generateSignature(timestamp.toString(), 'GET', '/users/self/verify', '')
+
+          subscribeMsg.signature = signature
+          subscribeMsg.key = conf.gdax.key
+          subscribeMsg.passphrase = conf.gdax.passphrase
+          subscribeMsg.timestamp = timestamp.toString()
+          subscribeMsg.channels.push('user')
+        }
+
+        websocket_client[product_id].send(JSON.stringify(subscribeMsg))
       })
 
-      websocket_client[product_id].on('message', (message) => {
-        // all messages with user_id are related to trades for current authenticated user
-        if(message.user_id){
+      websocket_client[product_id].on('message', function(data) {
+        var message
+        try {
+          message = JSON.parse(data)
+        } catch (e) {
+          if (so.debug) {
+            console.error('websocket parse error:', e)
+          }
+          return
+        }
+
+        // Handle user-specific messages (orders)
+        if (message.user_id) {
           if (so.debug) {
             console.log('websocket user channel income', message)
           }
@@ -70,94 +204,60 @@ module.exports = function gdax (conf) {
           case 'match':
             handleOrderMatch(message, product_id)
             break
-          default:
-            break
           }
         }
 
+        // Handle public messages
         switch (message.type) {
-        case 'open':
-          break
-        case 'done':
-          break
-        case 'change':
-          break
         case 'match':
           handleTrade(message, product_id)
           break
         case 'ticker':
           handleTicker(message, product_id)
           break
-        default:
+        case 'subscriptions':
+          if (so.debug) {
+            console.log('websocket subscribed:', message.channels)
+          }
+          break
+        case 'error':
+          console.error('websocket error message:', message.message)
           break
         }
       })
 
-      websocket_client[product_id].on('error', (err) => {
+      websocket_client[product_id].on('error', function(err) {
         client_state.errored = true
-
         if (so.debug) {
-          console.error('websocket error: ', err, 'restarting websocket connection')
+          console.error('websocket error:', err, 'restarting websocket connection')
         }
-
-        websocket_client[product_id].disconnect()
+        websocket_client[product_id].close()
         websocket_client[product_id] = null
         websocket_cache[product_id] = null
-        websocketClient(product_id)
+        setTimeout(function() {
+          websocketClient(product_id)
+        }, 5000)
       })
 
-      websocket_client[product_id].on('close', () => {
-        if (client_state.errored){
+      websocket_client[product_id].on('close', function() {
+        if (client_state.errored) {
           client_state.errored = false
           return
         }
-
         if (so.debug) {
-          console.error('websocket connection to '+product_id+' closed, attempting reconnect')
+          console.error('websocket connection to ' + product_id + ' closed, attempting reconnect')
         }
-
         websocket_client[product_id] = null
-        websocket_client[product_id] = websocketClient(product_id)
+        setTimeout(function() {
+          websocketClient(product_id)
+        }, 5000)
       })
     }
     return websocket_client[product_id]
   }
 
-  function authedClient () {
-    if (!authed_client) {
-      if (!conf.gdax || !conf.gdax.key || conf.gdax.key === 'YOUR-API-KEY') {
-        throw new Error('please configure your GDAX credentials in conf.js')
-      }
-      if (conf.gdax.sandbox === true) {
-        conf.gdax.apiURI = 'https://api-public.sandbox.pro.coinbase.com'
-      }
-      authed_client = new Gdax.AuthenticatedClient(conf.gdax.key, conf.gdax.b64secret, conf.gdax.passphrase, conf.gdax.apiURI)
-    }
-    return authed_client
-  }
-
-  function statusErr (resp, body) {
-    if (resp.statusCode !== 200) {
-      var err = new Error('non-200 status: ' + resp.statusCode)
-      err.code = 'HTTP_STATUS'
-      err.body = body
-      return err
-    }
-  }
-
-  function retry (method, args, err) {
-    if (method !== 'getTrades') {
-      console.error(('\nGDAX API is down! unable to call ' + method + ', retrying in 10s').red)
-      if (err) console.error(err)
-      console.error(args.slice(0, -1))
-    }
-    setTimeout(function () {
-      exchange[method].apply(exchange, args)
-    }, 10000)
-  }
-
   function handleOrderOpen(update, product_id) {
-    websocket_cache[product_id].orders['~'+update.order_id] = {
+    websocket_cache[product_id].orders['~' + update.order_id] = {
       id: update.order_id,
       price: update.price,
       size: update.remaining_size,
@@ -170,48 +270,12 @@ module.exports = function gdax (conf) {
   }
 
   function handleOrderDone(update, product_id) {
-    let cached_order = websocket_cache[product_id].orders['~'+update.order_id]
-    if(cached_order){
-      /*
-      order canceled by user or on platform: which must be retried see "reason":
-      { type: 'done',
-        side: 'sell',
-        order_id: 'xxxx',
-        reason: 'canceled',
-        product_id: 'LTC-EUR',
-        price: '142.33000000',
-        remaining_size: '1.24390150',
-        sequence: 1337,
-        user_id: '5a2aeXXX',
-        profile_id: 'xxx',
-        time: '2018-03-09T16:28:49.293000Z'
-      }
-
-      complete order response; no further action:
-      { type: 'done',
-        side: 'sell',
-        order_id: 'xxxx',
-        reason: 'filled',
-        product_id: 'LTC-EUR',
-        price: '142.81000000',
-        remaining_size: '0.00000000',
-        sequence: 1337,
-        user_id: '5a2aeXXX',
-        profile_id: 'xxx',
-        time: '2018-03-09T16:56:39.352000Z'
-      }
-      */
-
-      // get order "reason":
-      //  - "canceled" by user or platform
-      //  - "filled" order successfully placed and filled
-      let reason = update.reason
-
+    var cached_order = websocket_cache[product_id].orders['~' + update.order_id]
+    if (cached_order) {
+      var reason = update.reason
       cached_order.status = 'done'
 
-      // "canceled" is not a success order instead it must be retried
-      // force zenbot a order retry; see "engine.js" for possible retry conditions
-      if (reason && reason == 'canceled') {
+      if (reason && reason === 'canceled') {
         cached_order.status = 'rejected'
         cached_order.reject_reason = 'post only'
       }
@@ -223,17 +287,18 @@ module.exports = function gdax (conf) {
   }
 
   function handleOrderChange(update, product_id) {
-    var cached_order = websocket_cache[product_id].orders['~'+update.order_id]
-    if(cached_order && update.new_size){
+    var cached_order = websocket_cache[product_id].orders['~' + update.order_id]
+    if (cached_order && update.new_size) {
       cached_order.size = update.new_size
     }
   }
 
   function handleOrderMatch(update, product_id) {
-    var cached_order = websocket_cache[product_id].orders['~'+update.maker_order_id] || websocket_cache[product_id].orders['~'+update.taker_order_id]
-    if(cached_order){
+    var cached_order = websocket_cache[product_id].orders['~' + update.maker_order_id] ||
+                       websocket_cache[product_id].orders['~' + update.taker_order_id]
+    if (cached_order) {
       cached_order.price = update.price
-      cached_order.filled_size = (parseFloat(cached_order.filled_size) + update.size).toString()
+      cached_order.filled_size = (parseFloat(cached_order.filled_size) + parseFloat(update.size)).toString()
     }
   }
 
@@ -247,60 +312,90 @@ module.exports = function gdax (conf) {
     websocket_cache[product_id].ticker = ticker
   }
 
+  function retry(method, args, err) {
+    if (method !== 'getTrades') {
+      console.error(('\nCoinbase API is down! unable to call ' + method + ', retrying in 10s').red)
+      if (err) console.error(err)
+      console.error(args.slice(0, -1))
+    }
+    setTimeout(function() {
+      exchange[method].apply(exchange, args)
+    }, 10000)
+  }
+
+  function validateCredentials() {
+    if (!conf.gdax || !conf.gdax.key || conf.gdax.key === 'YOUR-API-KEY') {
+      throw new Error('please configure your Coinbase credentials in conf.js')
+    }
+  }
+
   var orders = {}
 
   var exchange = {
     name: 'gdax',
     historyScan: 'backward',
-    makerFee: 0.35,
-    takerFee: 0.35,
+    makerFee: 0.40,
+    takerFee: 0.60,
     backfillRateLimit: 335,
 
-    getProducts: function () {
+    getProducts: function() {
       return require('./products.json')
     },
 
-    getTrades: function (opts, cb) {
+    getTrades: function(opts, cb) {
       var func_args = [].slice.call(arguments)
-      var client = publicClient(opts.product_id)
-      var args = {}
+
+      // Initialize websocket for this product
+      websocketClient(opts.product_id)
+
+      var path = '/products/' + opts.product_id + '/trades'
+      var queryParams = []
+
       if (opts.from) {
-        // move cursor into the future
-        args.before = opts.from
+        queryParams.push('before=' + opts.from)
+      } else if (opts.to) {
+        queryParams.push('after=' + opts.to)
       }
-      else if (opts.to) {
-        // move cursor into the past
-        args.after = opts.to
+
+      if (queryParams.length > 0) {
+        path += '?' + queryParams.join('&')
       }
-      // check for locally cached trades from the websocket feed
+
+      // Check websocket cache first
       var cache = websocket_cache[opts.product_id]
-      var max_trade_id = cache.trade_ids.reduce(function(a, b) {
-        return Math.max(a, b)
-      }, -1)
-      if (opts.from && max_trade_id >= opts.from) {
-        var fromIndex = cache.trades.findIndex((value)=> {return value.trade_id == opts.from})
-        var newTrades = cache.trades.slice(fromIndex + 1)
-        newTrades = newTrades.map(function (trade) {
-          return {
-            trade_id: trade.trade_id,
-            time: new Date(trade.time).getTime(),
-            size: Number(trade.size),
-            price: Number(trade.price),
-            side: trade.side
-          }
-        })
-        newTrades.reverse()
-        cb(null, newTrades)
-        // trim cache
-        cache.trades = cache.trades.slice(fromIndex)
-        cache.trade_ids = cache.trade_ids.slice(fromIndex)
-        return
+      if (cache) {
+        var max_trade_id = cache.trade_ids.reduce(function(a, b) {
+          return Math.max(a, b)
+        }, -1)
+
+        if (opts.from && max_trade_id >= opts.from) {
+          var fromIndex = cache.trades.findIndex(function(value) {
+            return value.trade_id === opts.from
+          })
+          var newTrades = cache.trades.slice(fromIndex + 1)
+          newTrades = newTrades.map(function(trade) {
+            return {
+              trade_id: trade.trade_id,
+              time: new Date(trade.time).getTime(),
+              size: Number(trade.size),
+              price: Number(trade.price),
+              side: trade.side
+            }
+          })
+          newTrades.reverse()
+          cb(null, newTrades)
+          cache.trades = cache.trades.slice(fromIndex)
+          cache.trade_ids = cache.trade_ids.slice(fromIndex)
+          return
+        }
       }
-      if(so.debug) console.log('getproducttrades call')
-      client.getProductTrades(opts.product_id, args, function (err, resp, body) {
-        if (!err) err = statusErr(resp, body)
+
+      if (so.debug) console.log('getTrades call:', path)
+
+      makePublicRequest('GET', path, function(err, resp, body) {
         if (err) return retry('getTrades', func_args, err)
-        var trades = body.map(function (trade) {
+
+        var trades = body.map(function(trade) {
           return {
             trade_id: trade.trade_id,
             time: new Date(trade.time).getTime(),
@@ -314,24 +409,21 @@ module.exports = function gdax (conf) {
       })
     },
 
-    getBalance: function (opts, cb) {
+    getBalance: function(opts, cb) {
       var func_args = [].slice.call(arguments)
-      var client = authedClient()
+      validateCredentials()
 
-      if (so.debug) {
-        console.log('getaccounts call')
-      }
+      if (so.debug) console.log('getBalance call')
 
-      client.getAccounts(function (err, resp, body) {
-        if (!err) err = statusErr(resp, body)
+      makeRequest('GET', '/accounts', null, function(err, resp, body) {
         if (err) return retry('getBalance', func_args, err)
-        var balance = {asset: 0, currency: 0}
-        body.forEach(function (account) {
+
+        var balance = { asset: 0, currency: 0 }
+        body.forEach(function(account) {
           if (account.currency === opts.currency) {
             balance.currency = account.balance
             balance.currency_hold = account.hold
-          }
-          else if (account.currency === opts.asset) {
+          } else if (account.currency === opts.asset) {
             balance.asset = account.balance
             balance.asset_hold = account.hold
           }
@@ -340,182 +432,166 @@ module.exports = function gdax (conf) {
       })
     },
 
-    getQuote: function (opts, cb) {
-      // check websocket cache first
-      if(websocket_cache[opts.product_id]) {
+    getQuote: function(opts, cb) {
+      // Check websocket cache first
+      if (websocket_cache[opts.product_id]) {
         var ticker = websocket_cache[opts.product_id].ticker
-        if(ticker.best_ask && ticker.best_bid){
-          cb(null, {bid: ticker.best_bid, ask: ticker.best_ask})
+        if (ticker.best_ask && ticker.best_bid) {
+          cb(null, { bid: ticker.best_bid, ask: ticker.best_ask })
           return
         }
       }
+
       var func_args = [].slice.call(arguments)
-      var client = publicClient(opts.product_id)
-      if(so.debug) console.log('getproductticker call')
-      client.getProductTicker(opts.product_id, function (err, resp, body) {
-        if (!err) err = statusErr(resp, body)
+      var path = '/products/' + opts.product_id + '/ticker'
+
+      if (so.debug) console.log('getQuote call:', path)
+
+      makePublicRequest('GET', path, function(err, resp, body) {
         if (err) return retry('getQuote', func_args, err)
-        if (body.bid || body.ask)
-          cb(null, {bid: body.bid, ask: body.ask})
-        else
-          cb({code: 'ENOTFOUND', body: opts.product_id + ' has no liquidity to quote'})
+
+        if (body.bid || body.ask) {
+          cb(null, { bid: body.bid, ask: body.ask })
+        } else {
+          cb({ code: 'ENOTFOUND', body: opts.product_id + ' has no liquidity to quote' })
+        }
       })
     },
 
-    cancelOrder: function (opts, cb) {
+    cancelOrder: function(opts, cb) {
       var func_args = [].slice.call(arguments)
-      var client = authedClient()
+      validateCredentials()
 
-      if (so.debug) {
-        console.log('cancelorder call')
-      }
+      if (so.debug) console.log('cancelOrder call:', opts.order_id)
 
-      client.cancelOrder(opts.order_id, function (err, resp, body) {
-        if (body && (body.message === 'Order already done' || body.message === 'order not found')) {
+      makeRequest('DELETE', '/orders/' + opts.order_id, null, function(err, resp, body) {
+        if (body && (body.message === 'Order already done' || body.message === 'order not found' || body.message === 'NotFound')) {
           return cb()
         }
-
-        if (!err) {
-          err = statusErr(resp, body)
-        }
-
-        if (err) {
-          return retry('cancelOrder', func_args, err)
-        }
-
+        if (err) return retry('cancelOrder', func_args, err)
         cb()
       })
     },
 
-    buy: function (opts, cb) {
+    buy: function(opts, cb) {
       var func_args = [].slice.call(arguments)
-      var client = authedClient()
-      if (typeof opts.post_only === 'undefined') {
-        opts.post_only = true
+      validateCredentials()
+
+      var orderParams = {
+        product_id: opts.product_id,
+        side: 'buy',
+        size: opts.size
       }
+
       if (opts.order_type === 'taker') {
-        delete opts.price
-        delete opts.post_only
-        delete opts.cancel_after
-        opts.type = 'market'
-      }
-      else {
-        opts.time_in_force = 'GTT'
-      }
-      delete opts.order_type
-
-      if (so.debug) {
-        console.log('buy call')
+        orderParams.type = 'market'
+      } else {
+        orderParams.type = 'limit'
+        orderParams.price = opts.price
+        orderParams.post_only = opts.post_only !== false
+        orderParams.time_in_force = 'GTT'
+        orderParams.cancel_after = opts.cancel_after || 'day'
       }
 
-      client.buy(opts, function (err, resp, body) {
+      if (so.debug) console.log('buy call:', orderParams)
+
+      makeRequest('POST', '/orders', orderParams, function(err, resp, body) {
         if (body && body.message === 'Insufficient funds') {
           return cb(null, {
             status: 'rejected',
             reject_reason: 'balance'
           })
         }
-
-        if (!err) {
-          err = statusErr(resp, body)
+        if (body && body.message && body.message.match(/price/i)) {
+          return cb(null, {
+            status: 'rejected',
+            reject_reason: 'price'
+          })
         }
-
-        if (err) {
-          return retry('buy', func_args, err)
-        }
+        if (err) return retry('buy', func_args, err)
 
         orders['~' + body.id] = body
         cb(null, body)
       })
     },
 
-    sell: function (opts, cb) {
+    sell: function(opts, cb) {
       var func_args = [].slice.call(arguments)
-      var client = authedClient()
+      validateCredentials()
 
-      if (typeof opts.post_only === 'undefined') {
-        opts.post_only = true
+      var orderParams = {
+        product_id: opts.product_id,
+        side: 'sell',
+        size: opts.size
       }
 
       if (opts.order_type === 'taker') {
-        delete opts.price
-        delete opts.post_only
-        delete opts.cancel_after
-        opts.type = 'market'
-      }
-      else {
-        opts.time_in_force = 'GTT'
-      }
-      delete opts.order_type
-
-      if (so.debug) {
-        console.log('sell call')
+        orderParams.type = 'market'
+      } else {
+        orderParams.type = 'limit'
+        orderParams.price = opts.price
+        orderParams.post_only = opts.post_only !== false
+        orderParams.time_in_force = 'GTT'
+        orderParams.cancel_after = opts.cancel_after || 'day'
       }
 
-      client.sell(opts, function (err, resp, body) {
+      if (so.debug) console.log('sell call:', orderParams)
+
+      makeRequest('POST', '/orders', orderParams, function(err, resp, body) {
         if (body && body.message === 'Insufficient funds') {
           return cb(null, {
             status: 'rejected',
             reject_reason: 'balance'
           })
         }
-
-        if (!err) {
-          err = statusErr(resp, body)
+        if (body && body.message && body.message.match(/price/i)) {
+          return cb(null, {
+            status: 'rejected',
+            reject_reason: 'price'
+          })
         }
-
-        if (err) {
-          return retry('sell', func_args, err)
-        }
+        if (err) return retry('sell', func_args, err)
 
         orders['~' + body.id] = body
         cb(null, body)
       })
     },
 
-    getOrder: function (opts, cb) {
-      if(websocket_cache[opts.product_id] && websocket_cache[opts.product_id].orders['~' + opts.order_id]) {
-        let order_cache = websocket_cache[opts.product_id].orders['~' + opts.order_id]
-
+    getOrder: function(opts, cb) {
+      // Check websocket cache first
+      if (websocket_cache[opts.product_id] && websocket_cache[opts.product_id].orders['~' + opts.order_id]) {
+        var order_cache = websocket_cache[opts.product_id].orders['~' + opts.order_id]
         if (so.debug) {
           console.log('getOrder websocket cache', order_cache)
         }
-
         cb(null, order_cache)
         return
       }
 
       var func_args = [].slice.call(arguments)
-      var client = authedClient()
+      validateCredentials()
 
-      if (so.debug) {
-        console.log('getorder call')
-      }
+      if (so.debug) console.log('getOrder call:', opts.order_id)
 
-      client.getOrder(opts.order_id, function (err, resp, body) {
-        if (!err && resp.statusCode !== 404) {
-          err = statusErr(resp, body)
-        }
-
-        if (resp.statusCode === 404) {
-          // order was cancelled. recall from cache
+      makeRequest('GET', '/orders/' + opts.order_id, null, function(err, resp, body) {
+        if (resp && resp.statusCode === 404) {
+          // Order was cancelled, recall from cache
           body = orders['~' + opts.order_id]
-          body.status = 'done'
-          body.done_reason = 'canceled'
+          if (body) {
+            body.status = 'done'
+            body.done_reason = 'canceled'
+          }
+          return cb(null, body)
         }
-
-        if (err) {
-          return retry('getOrder', func_args, err)
-        }
-
+        if (err) return retry('getOrder', func_args, err)
         cb(null, body)
       })
     },
 
-    // return the property used for range querying.
-    getCursor: function (trade) {
+    getCursor: function(trade) {
       return trade.trade_id
     }
   }
+
   return exchange
 }

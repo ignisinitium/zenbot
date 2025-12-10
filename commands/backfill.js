@@ -15,7 +15,12 @@ module.exports = function (program, conf) {
     .option('--end   <unix_in_ms> | <datetime>', 'upper bound as unix time in ms or format ("YYYYMMDDhhmm")', Number, -1)
     .action(function (selector, cmd) {
       selector = objectifySelector(selector || conf.selector)
-      var exchange = require(`../extensions/exchanges/${selector.exchange_id}/exchange`)(conf)
+      // Only GDAX/Coinbase is supported
+      if (selector.exchange_id !== 'gdax') {
+        console.error('cannot backfill ' + selector.normalized + ': only gdax (Coinbase) exchange is supported')
+        process.exit(1)
+      }
+      var exchange = require('../extensions/exchanges/gdax/exchange')(conf)
       if (!exchange) {
         console.error('cannot backfill ' + selector.normalized + ': exchange not implemented')
         process.exit(1)
@@ -65,21 +70,25 @@ module.exports = function (program, conf) {
           start_time = new Date().getTime() - (86400000 * cmd.days)
         }
       }
-      resume_markers.find({selector: selector.normalized}).toArray(function (err, results) {
-        if (err) throw err
-        markers = results.sort(function (a, b) {
-          if (mode === 'backward') {
-            if (a.to > b.to) return -1
-            if (a.to < b.to) return 1
-          }
-          else {
-            if (a.from < b.from) return -1
-            if (a.from > b.from) return 1
-          }
-          return 0
+      // MongoDB v6+ uses promise-based API
+      resume_markers.find({selector: selector.normalized}).toArray()
+        .then(function(results) {
+          markers = results.sort(function (a, b) {
+            if (mode === 'backward') {
+              if (a.to > b.to) return -1
+              if (a.to < b.to) return 1
+            }
+            else {
+              if (a.from < b.from) return -1
+              if (a.from > b.from) return 1
+            }
+            return 0
+          })
+          getNext()
         })
-        getNext()
-      })
+        .catch(function(err) {
+          throw err
+        })
 
       function getNext () {
         var opts = {product_id: selector.product_id}
